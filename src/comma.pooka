@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Comma reads and writes CSV: the comma-separated values of RFC 4180,
+//// and the semicolon and tab variants spreadsheets export.
+////
+//// Fields may be quoted, and a quoted field may hold the separator, line
+//// breaks, and quotes written twice. Lines end with CRLF, LF or CR. A byte
+//// order mark at the start is skipped, and empty lines are ignored.
+////
+//// ## Read rows
+////
+//// ```pooka
+//// module main
+////
+//// import comma
+////
+//// main() {
+////   let assert Ok(rows) = comma.parse("title,pages\n\"Moby, Dick\",635\n")
+////   echo rows
+//// }
+//// ```
+////
+//// ## Read a table with a header
+////
+//// ```pooka
+//// module main
+////
+//// import comma
+////
+//// main() {
+////   let assert Ok(table) = comma.read_table("title,pages\nEmma,474\n")
+////   echo table.header
+////   echo table.records()
+//// }
+//// ```
+////
+//// ## Write rows
+////
+//// ```pooka
+//// module main
+////
+//// import comma
+//// import pooka/io
+////
+//// main() {
+////   io.print(comma.encode([["title", "note"], ["Emma", "said \"hello\""]]))
+//// }
+//// ```
+
+module comma
+
+import pooka/bit_array
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// How fields are separated: a comma, unless a file uses another single
+/// character.
+class Dialect(separator: String)
+
+/// Commas, as RFC 4180 describes.
+standard() -> Dialect {
+  Dialect(",")
+}
+
+/// Semicolons, as spreadsheets write CSV where the comma is the decimal
+/// mark.
+semicolon() -> Dialect {
+  Dialect(";")
+}
+
+/// Tabs (TSV).
+tab() -> Dialect {
+  Dialect("\t")
+}
+
+/// Why a file could not be read, and the line it went wrong on. Line 0
+/// means the problem is not in the text itself, such as a bad dialect.
+class ParseError(line: Int, message: String) {
+  /// The problem in a sentence, for showing to a person.
+  describe() -> String {
+    match line {
+      0 -> message
+      _ -> "Line " + int.to_string(line) + ": " + message
+    }
+  }
+}
+
+/// A file whose first row names its columns.
+class Table(header: List(String), rows: List(List(String))) {
+  /// Each row as pairs of column name and value.
+  ///
+  /// ```pooka
+  /// module main
+  ///
+  /// import comma
+  ///
+  /// main() {
+  ///   let assert Ok(table) = comma.read_table("a,b\n1,2\n")
+  ///   assert table.records() == [[#("a", "1"), #("b", "2")]]
+  /// }
+  /// ```
+  records() -> List(List(#(String, String))) {
+    list.map(rows, fn(row) { list.zip(header, row) })
+  }
+}
+
+/// The rows of comma-separated text.
+parse(text: String) -> Result(List(List(String)), ParseError) {
+  parse_with(text, standard())
+}
+
+/// The rows of text in another dialect.
+///
+/// ```pooka
+/// module main
+///
+/// import comma
+///
+/// main() {
+///   assert comma.parse_with("a;b\n", comma.semicolon()) == Ok([["a", "b"]])
+/// }
+/// ```
+parse_with(text: String, dialect: Dialect) -> Result(
+  List(List(String)),
+  ParseError
+) {
+  let numbered = _numbered(bit_array.from_string(text), dialect)?
+  Ok(list.map(numbered, fn(row) { row.1 }))
+}
+
+/// Read bytes, such as an uploaded file, which must be UTF-8.
+parse_bytes(bytes: BitArray, dialect: Dialect) -> Result(
+  List(List(String)),
+  ParseError
+) {
+  let numbered = _numbered(bytes, dialect)?
+  Ok(list.map(numbered, fn(row) { row.1 }))
+}
+
+/// A table whose first row is its header. Every other row must have as
+/// many fields as the header.
+read_table(text: String) -> Result(Table, ParseError) {
+  read_table_bytes(bit_array.from_string(text), standard())
+}
+
+/// `read_table` for bytes in any dialect.
+read_table_bytes(bytes: BitArray, dialect: Dialect) -> Result(
+  Table,
+  ParseError
+) {
+  match _numbered(bytes, dialect)? {
+    [] -> Error(ParseError(1, "The file has no header row."))
+    [#(_, header), ..rows] -> {
+      let width = list.length(header)
+      let checked = list.try_map(rows, fn(row) {
+        let #(line, fields) = row
+        let count = list.length(fields)
+        match count == width {
+          True -> Ok(fields)
+          False -> Error(
+            ParseError(
+              line,
+              "The row has " + int.to_string(count) + " fields but the header has " + int.to_string(
+                width
+              ) + "."
+            )
+          )
+        }
+      })?
+      Ok(Table(header, checked))
+    }
+  }
+}
+
+/// Rows as comma-separated text, each line ending in CRLF. Fields holding
+/// a separator, a quote or a line break are quoted.
+encode(rows: List(List(String))) -> String {
+  encode_with(rows, standard())
+}
+
+/// `encode` in another dialect.
+encode_with(rows: List(List(String)), dialect: Dialect) -> String {
+  rows
+  |> list.map(fn(row) {
+    string.join(
+      list.map(row, fn(cell) { _quote(cell, dialect.separator) }),
+      dialect.separator
+    ) + "\r\n"
+  })
+  |> string.join("")
+}
+
+/// Keep a spreadsheet from running a cell as a formula. A cell starting
+/// with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`.
+/// Use it on values that came from other people before exporting them.
+///
+/// ```pooka
+/// module main
+///
+/// import comma
+///
+/// main() {
+///   assert comma.neutralise("=HYPERLINK(\"x\")") == "'=HYPERLINK(\"x\")"
+///   assert comma.neutralise("plain") == "plain"
+/// }
+/// ```
+neutralise(cell: String) -> String {
+  let risky = list.any(["=", "+", "-", "@", "\t", "\r"], fn(prefix) {
+    string.starts_with(cell, prefix)
+  })
+  match risky {
+    True -> "'" + cell
+    False -> cell
+  }
+}
+
+_quote(cell: String, separator: String) -> String {
+  let needs = list.any([separator, "\"", "\r", "\n"], fn(special) {
+    string.contains(cell, special)
+  })
+  match needs {
+    True -> "\"" + string.replace(cell, "\"", "\"\"") + "\""
+    False -> cell
+  }
+}
+
+// --- reading ----------------------------------------------------------------
+
+// Rows with the line each starts on.
+_numbered(bytes: BitArray, dialect: Dialect) -> Result(
+  List(#(Int, List(String))),
+  ParseError
+) {
+  let separator = match bit_array.from_string(dialect.separator) {
+    <<byte>> if byte != 34 && byte != 10 && byte != 13 && byte < 128 -> Ok(byte)
+    _ -> Error(
+      ParseError(
+        0,
+        "The separator must be one character other than a quote or a line break."
+      )
+    )
+  }?
+  let start = match bytes {
+    <<239, 187, 191, _:bytes>> -> 3
+    _ -> 0
+  }
+  _field(_Reader(bytes, separator), start, 1, 1, [], [])
+}
+
+class _Reader(bytes: BitArray, separator: Int)
+
+_byte(bytes: BitArray, at: Int) -> Option(Int) {
+  match bytes {
+    <<_:bytes-size(at), byte, _:bytes>> -> Some(byte)
+    _ -> None
+  }
+}
+
+// At the start of a field. `first` is the line the current row began on.
+_field(
+  reader: _Reader,
+  at: Int,
+  line: Int,
+  first: Int,
+  row: List(String),
+  rows: List(#(Int, List(String)))
+) -> Result(List(#(Int, List(String))), ParseError) {
+  match #(_byte(reader.bytes, at), row) {
+    // The text ends after a line break: nothing is pending.
+    #(None, []) -> Ok(list.reverse(rows))
+    // The text ends after a separator: the last field is empty.
+    #(None, _) -> Ok(
+      list.reverse([#(first, list.reverse(["", ..row])), ..rows])
+    )
+    // An empty line.
+    #(Some(13), []) | #(Some(10), []) -> {
+      let next = _line_end(reader.bytes, at)
+      _field(reader, next, line + 1, line + 1, [], rows)
+    }
+    #(Some(34), _) -> _quoted(
+      reader,
+      at + 1,
+      at + 1,
+      [],
+      line,
+      line,
+      first,
+      row,
+      rows
+    )
+    _ -> {
+      let end = _unquoted_end(reader, at)
+      let text = _text(reader.bytes, at, end - at, line)?
+      _after(reader, end, line, first, [text, ..row], rows)
+    }
+  }
+}
+
+_unquoted_end(reader: _Reader, at: Int) -> Int {
+  match _byte(reader.bytes, at) {
+    None -> at
+    Some(byte) if byte == reader.separator || byte == 13 || byte == 10 -> at
+    _ -> _unquoted_end(reader, at + 1)
+  }
+}
+
+// Inside quotes, from `from`: `pieces` holds the text before an escaped
+// quote, newest first.
+_quoted(
+  reader: _Reader,
+  from: Int,
+  at: Int,
+  pieces: List(String),
+  opened: Int,
+  line: Int,
+  first: Int,
+  row: List(String),
+  rows: List(#(Int, List(String)))
+) -> Result(List(#(Int, List(String))), ParseError) {
+  match _byte(reader.bytes, at) {
+    None -> Error(ParseError(opened, "A quoted field is not closed."))
+    Some(10) -> _quoted(
+      reader,
+      from,
+      at + 1,
+      pieces,
+      opened,
+      line + 1,
+      first,
+      row,
+      rows
+    )
+    Some(34) -> {
+      let piece = _text(reader.bytes, from, at - from, line)?
+      match _byte(reader.bytes, at + 1) {
+        // A quote written twice is one quote.
+        Some(34) -> _quoted(
+          reader,
+          at + 2,
+          at + 2,
+          ["\"", piece, ..pieces],
+          opened,
+          line,
+          first,
+          row,
+          rows
+        )
+        _ -> {
+          let text = string.join(list.reverse([piece, ..pieces]), "")
+          _after(reader, at + 1, line, first, [text, ..row], rows)
+        }
+      }
+    }
+    _ -> _quoted(reader, from, at + 1, pieces, opened, line, first, row, rows)
+  }
+}
+
+// After a field: a separator, a line break, the end, or a mistake.
+_after(
+  reader: _Reader,
+  at: Int,
+  line: Int,
+  first: Int,
+  row: List(String),
+  rows: List(#(Int, List(String)))
+) -> Result(List(#(Int, List(String))), ParseError) {
+  match _byte(reader.bytes, at) {
+    None -> Ok(list.reverse([#(first, list.reverse(row)), ..rows]))
+    Some(byte) if byte == reader.separator -> _field(
+      reader,
+      at + 1,
+      line,
+      first,
+      row,
+      rows
+    )
+    Some(13) | Some(10) -> _field(
+      reader,
+      _line_end(reader.bytes, at),
+      line + 1,
+      line + 1,
+      [],
+      [#(first, list.reverse(row)), ..rows]
+    )
+    _ -> Error(
+      ParseError(
+        line,
+        "Text follows a closing quote. Write a quote inside a quoted field as two quotes."
+      )
+    )
+  }
+}
+
+// Past CRLF, LF or CR at `at`.
+_line_end(bytes: BitArray, at: Int) -> Int {
+  match #(_byte(bytes, at), _byte(bytes, at + 1)) {
+    #(Some(13), Some(10)) -> at + 2
+    _ -> at + 1
+  }
+}
+
+_text(bytes: BitArray, at: Int, length: Int, line: Int) -> Result(
+  String,
+  ParseError
+) {
+  let assert Ok(piece) = bit_array.slice(bytes, at, length)
+  match bit_array.to_string(piece) {
+    Ok(text) -> Ok(text)
+    Error(_) -> Error(ParseError(line, "The text is not valid UTF-8."))
+  }
+}

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module comma_test
+
+import comma
+import pooka/string
+
+test "plain rows, with every kind of line end" {
+  assert comma.parse("a,b\r\nc,d\ne,f\rg,h") ==
+  Ok([["a", "b"], ["c", "d"], ["e", "f"], ["g", "h"]])
+}
+
+test "quoted fields keep separators, quotes and line breaks" {
+  assert comma.parse("\"Moby, Dick\",\"say \"\"hi\"\"\",\"two\nlines\"\n") ==
+  Ok([["Moby, Dick", "say \"hi\"", "two\nlines"]])
+  assert comma.parse("\"\",x") == Ok([["", "x"]])
+}
+
+test "empty fields, empty lines and a byte order mark" {
+  assert comma.parse("\u{FEFF}a,,b,\n\n\nc\n") == Ok(
+    [["a", "", "b", ""], ["c"]]
+  )
+  assert comma.parse("") == Ok([])
+  assert comma.parse("ü,ß") == Ok([["ü", "ß"]])
+}
+
+test "mistakes name their line" {
+  let assert Error(open) = comma.parse("a\nb\n\"never closed\n")
+  assert open.line == 3
+  assert open.describe() == "Line 3: A quoted field is not closed."
+  let assert Error(trailing) = comma.parse("a\n\"multi\nline\"x\n")
+  assert trailing.line == 3
+  let assert Error(bytes) = comma.parse_bytes(
+    <<"a\n":utf8, 255>>,
+    comma.standard()
+  )
+  assert bytes.line == 2
+  let assert Error(dialect) = comma.parse_with("a", comma.Dialect("\""))
+  assert dialect.line == 0
+}
+
+test "other dialects" {
+  assert comma.parse_with("a;b\n1,5;2", comma.semicolon()) == Ok(
+    [["a", "b"], ["1,5", "2"]]
+  )
+  assert comma.parse_with("a\tb", comma.tab()) == Ok([["a", "b"]])
+}
+
+test "tables check every row against the header" {
+  let assert Ok(table) = comma.read_table(
+    "title,pages\nEmma,474\n\"Moby, Dick\",635\n"
+  )
+  assert table.header == ["title", "pages"]
+  assert table.records() == [
+    [#("title", "Emma"), #("pages", "474")],
+    [#("title", "Moby, Dick"), #("pages", "635")]
+  ]
+  let assert Error(short) = comma.read_table("a,b\n1,2\n3\n")
+  assert short.describe() == "Line 3: The row has 1 fields but the header has 2."
+  let assert Error(empty) = comma.read_table("\n")
+  assert empty.message == "The file has no header row."
+}
+
+test "writing quotes only what needs it, and reads back the same" {
+  let rows = [
+    ["title", "note"],
+    ["Moby, Dick", "say \"hi\"\nthen go"],
+    ["plain", ""]
+  ]
+  let text = comma.encode(rows)
+  assert text == "title,note\r\n\"Moby, Dick\",\"say \"\"hi\"\"\nthen go\"\r\nplain,\r\n"
+  assert comma.parse(text) == Ok(rows)
+  assert comma.encode_with([["a;b", "c"]], comma.semicolon()) == "\"a;b\";c\r\n"
+}
+
+test "formulas are neutralised on request" {
+  assert comma.neutralise("=1+1") == "'=1+1"
+  assert comma.neutralise("-2") == "'-2"
+  assert comma.neutralise("@SUM") == "'@SUM"
+  assert comma.neutralise("safe") == "safe"
+  assert string.length(comma.neutralise("")) == 0
+}

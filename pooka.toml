@@ -1,0 +1,13 @@
+name = "comma"
+version = "1.0.0"
+description = "CSV reading and writing for Pooka"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "comma" }
+links = [
+  { title = "Issues", href = "https://github.com/peregrinefinch/comma/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
